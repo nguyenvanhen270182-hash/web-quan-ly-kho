@@ -59,6 +59,10 @@ export default function App() {
 
   // State ẩn/hiện toàn bộ bộ lọc chi tiết & thanh lọc nhanh phía trên
   const [showFilters, setShowFilters] = useState(false);
+  // Số ngày miễn phí lưu kho (mặc định 15 ngày)
+  const [freeStorageDays, setFreeStorageDays] = useState(15);
+  // Đơn giá lưu kho mặc định 18 đ/kg/ngày
+  const [storageRate, setStorageRate] = useState(18);
 
   // Theo dõi giá trị form để hiển thị trực quan số lượng dự kiến
   const watchAdjustType = Form.useWatch('adjust_type', form);
@@ -453,10 +457,15 @@ if (filterType === 'STOCK') {
   // =========================================================================
   // TÍNH TOÁN TỔNG SỐ LƯỢNG, TỔNG NET & TỔNG TIỀN
   // =========================================================================
-  const summaryStats = useMemo(() => {
+const summaryStats = useMemo(() => {
     let totalQty = 0;
     let totalNetWeight = 0;
     let totalPrice = 0;
+    let totalStorageFee = 0;
+
+    const todayStart = dayjs().startOf('day');
+    const freeDays = Number(freeStorageDays) || 0;
+    const rate = Number(storageRate) || 0;
 
     filteredTransactions.forEach((item) => {
       const t = (item.type || '').toUpperCase();
@@ -476,6 +485,13 @@ if (filterType === 'STOCK') {
         totalNetWeight += lineNet;
         totalPrice += lineTotal;
       }
+
+      if (t === 'STOCK' && item.date) {
+        const itemDateStart = dayjs(item.date).startOf('day');
+        const actualDays = Math.max(0, todayStart.diff(itemDateStart, 'day'));
+        const chargeableDays = Math.max(0, actualDays - freeDays);
+        totalStorageFee += chargeableDays * lineNet * rate;
+      }
     });
 
     return {
@@ -483,8 +499,9 @@ if (filterType === 'STOCK') {
       totalQty,
       totalNetWeight: Math.round(totalNetWeight * 100) / 100,
       totalPrice,
+      totalStorageFee: Math.round(totalStorageFee),
     };
-  }, [filteredTransactions]);
+  }, [filteredTransactions, freeStorageDays, storageRate]);
 
   const columns = [
     { 
@@ -554,25 +571,64 @@ if (filterType === 'STOCK') {
         </Tooltip>
       ),
     },
-    ...(filterType === 'STOCK' ? [{
-      title: 'Thao Tác',
-      key: 'action',
-      width: 90,
-      align: 'center',
-      render: (_, record) => (
-        <Button 
-          type="primary" 
-          size="small" 
-          style={{ background: '#722ed1', borderColor: '#722ed1', fontWeight: 'bold' }}
-          onClick={(e) => {
-            e.stopPropagation();
-            handleOpenAdjustModal(record);
-          }}
-        >
-          ✏️ Đ/C
-        </Button>
-      )
-    }] : [])
+...(filterType === 'STOCK' ? [
+      {
+        title: 'Ngày Lưu',
+        key: 'storage_days',
+        width: 115,
+        align: 'center',
+        render: (_, r) => {
+          if (!r.date) return '-';
+          const actualDays = Math.max(0, dayjs().startOf('day').diff(dayjs(r.date).startOf('day'), 'day'));
+          const chargeableDays = Math.max(0, actualDays - (Number(freeStorageDays) || 0));
+          return (
+            <div style={{ lineHeight: 1.3 }}>
+              <b>{actualDays} ngày</b>
+              <div style={{ fontSize: 11, color: chargeableDays > 0 ? '#cf1322' : '#389e0d' }}>
+                {chargeableDays > 0 ? `(Tính phí: ${chargeableDays}N)` : '(Miễn phí)'}
+              </div>
+            </div>
+          );
+        }
+      },
+      {
+        title: 'Phí Lưu Kho',
+        key: 'storage_fee',
+        width: 120,
+        align: 'right',
+        render: (_, r) => {
+          if (!r.date) return '-';
+          const actualDays = Math.max(0, dayjs().startOf('day').diff(dayjs(r.date).startOf('day'), 'day'));
+          const chargeableDays = Math.max(0, actualDays - (Number(freeStorageDays) || 0));
+          const lineNet = (Number(r.so_luong) || 0) * (Number(r.net) || 1);
+          const fee = Math.round(chargeableDays * lineNet * (Number(storageRate) || 0));
+          return (
+            <b style={{ color: fee > 0 ? '#cf1322' : '#8c8c8c', whiteSpace: 'nowrap' }}>
+              {fee > 0 ? `${fee.toLocaleString()} đ` : '0 đ'}
+            </b>
+          );
+        }
+      },
+      {
+        title: 'Thao Tác',
+        key: 'action',
+        width: 90,
+        align: 'center',
+        render: (_, record) => (
+          <Button 
+            type="primary" 
+            size="small" 
+            style={{ background: '#722ed1', borderColor: '#722ed1', fontWeight: 'bold' }}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpenAdjustModal(record);
+            }}
+          >
+            ✏️ Đ/C
+          </Button>
+        )
+      }
+    ] : [])
   ];
 
   if (checkingAuth) {
@@ -972,7 +1028,31 @@ if (filterType === 'STOCK') {
                     {(summaryStats.totalNetWeight || 0).toLocaleString()} kg
                   </b>
                 </div>
-
+              {filterType === 'STOCK' && (
+                  <Flex align="center" gap={6} wrap="wrap">
+                    <span style={{ color: '#595959', fontSize: isMobile ? 12 : 14 }}>🎁 Free:</span>
+                    <InputNumber
+                      size="small"
+                      min={0}
+                      max={365}
+                      value={freeStorageDays}
+                      onChange={(val) => setFreeStorageDays(val ?? 0)}
+                      style={{ width: 60, fontWeight: 'bold' }}
+                    />
+                    <span style={{ color: '#595959', fontSize: isMobile ? 12 : 14 }}>ngày | Giá:</span>
+                    <InputNumber
+                      size="small"
+                      min={0}
+                      value={storageRate}
+                      onChange={(val) => setStorageRate(val ?? 0)}
+                      style={{ width: 65, fontWeight: 'bold' }}
+                    />
+                    <span style={{ color: '#595959', fontSize: isMobile ? 12 : 14 }}>đ/ngày ➔ 🧊 Tổng tiền lưu kho: </span>
+                    <b style={{ fontSize: isMobile ? '15px' : '18px', color: summaryStats.totalStorageFee > 0 ? '#cf1322' : '#389e0d' }}>
+                      {summaryStats.totalStorageFee.toLocaleString()} đ
+                    </b>
+                  </Flex>
+                )}
                 {summaryStats.totalPrice > 0 && (
                   <div>
                     <span style={{ color: '#595959', fontSize: isMobile ? 12 : 14 }}>💰 Tổng tiền: </span>
