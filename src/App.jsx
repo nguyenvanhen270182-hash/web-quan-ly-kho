@@ -291,10 +291,59 @@ export default function App() {
   };
 
   // =========================================================================
-  // LOGIC LỌC DỮ LIỆU TỔNG HỢP
+  // LOGIC LỌC DỮ LIỆU TỔNG HỢP (KÈM TRA CỨU NGÀY NHẬP CHO PHIẾU XUẤT)
   // =========================================================================
   const filteredTransactions = useMemo(() => {
     if (!transactions) return [];
+
+    // Bảng tra ngày nhập gốc theo stock_uuid / ref_uuid / uuid
+    const inDateMap = new Map();
+    transactions.forEach((row) => {
+      const t = (row.type || '').toUpperCase();
+      if ((t === 'IN' || t === 'NHẬP' || t === 'ADJUST_IN') && row.date) {
+        if (row.ref_uuid) inDateMap.set(row.ref_uuid, row.date);
+        if (row.stock_uuid) inDateMap.set(row.stock_uuid, row.date);
+        if (row.uuid) inDateMap.set(row.uuid, row.date);
+      }
+    });
+
+    const freeDays = Number(freeStorageDays) || 0;
+    const rate = Number(storageRate) || 0;
+
+    const enrichStorageForOut = (item) => {
+      const t = (item.type || '').toUpperCase();
+      if (t !== 'OUT' && t !== 'XUẤT') return item;
+
+      const importDate =
+        (item.stock_uuid && inDateMap.get(item.stock_uuid)) ||
+        (item.ref_uuid && inDateMap.get(item.ref_uuid)) ||
+        null;
+
+      if (!importDate || !item.date) {
+        return {
+          ...item,
+          import_date: importDate || '',
+          storage_days: null,
+          chargeable_days: 0,
+          storage_fee: 0,
+        };
+      }
+
+      const start = dayjs(importDate).startOf('day');
+      const end = dayjs(item.date).startOf('day');
+      const actualDays = Math.max(0, end.diff(start, 'day'));
+      const chargeableDays = Math.max(0, actualDays - freeDays);
+      const lineNet = Number(item.tong_net) || ((Number(item.so_luong) || 0) * (Number(item.net) || 1));
+      const fee = Math.round(chargeableDays * lineNet * rate);
+
+      return {
+        ...item,
+        import_date: importDate,
+        storage_days: actualDays,
+        chargeable_days: chargeableDays,
+        storage_fee: fee,
+      };
+    };
 
     const checkDateInRange = (itemDate) => {
       if (!dateRange || !dateRange[0] || !dateRange[1]) return true;
@@ -317,10 +366,10 @@ export default function App() {
       return isExactChosen ? current === keyword : current.includes(keyword);
     };
 
-if (filterType === 'STOCK') {
+    if (filterType === 'STOCK') {
       const stockMap = new Map();
 
-      // 1. Lưu toàn bộ các mẻ nhập vào Map (khóa gồm Tên sản phẩm + Vị trí + Ngày nhập)
+      // 1. Lưu toàn bộ các mẻ nhập vào Map
       transactions.forEach((row) => {
         const t = (row.type || '').toUpperCase();
         if (t === 'IN' || t === 'NHẬP' || t === 'ADJUST_IN') {
@@ -331,7 +380,6 @@ if (filterType === 'STOCK') {
 
           if (!prodName) return;
 
-          // Khóa kết hợp cả Ngày nhập để định danh đúng mẻ ngày đó
           const key = `${prodName}_${posName}_${itemDate}_${ticketNo}`;
 
           stockMap.set(key, {
@@ -346,7 +394,7 @@ if (filterType === 'STOCK') {
         }
       });
 
-      // 2. Duyệt qua các phiếu Xuất: Lấy ngày xuất trừ thẳng vào mẻ nhập có CÙNG NGÀY (hoặc cùng sản phẩm trong ngày đó)
+      // 2. Trừ các phiếu xuất vào mẻ nhập
       const exportTxs = transactions.filter((row) => {
         const t = (row.type || '').toUpperCase();
         return t === 'OUT' || t === 'XUẤT' || t === 'ADJUST_OUT';
@@ -354,10 +402,9 @@ if (filterType === 'STOCK') {
 
       exportTxs.forEach((expRow) => {
         const expProd = (expRow.product_name || '').trim().toLowerCase();
-        const expDate = expRow.date; // Ngày xuất hàng
+        const expDate = expRow.date;
         let expQty = Number(expRow.so_luong || 0);
 
-        // Ưu tiên 1: Trừ vào mẻ nhập đúng CÙNG TÊN SẢN PHẨM và CÙNG NGÀY
         for (let [key, stockItem] of stockMap.entries()) {
           if (expQty <= 0) break;
           const sameProd = stockItem.product_name.trim().toLowerCase() === expProd;
@@ -376,8 +423,6 @@ if (filterType === 'STOCK') {
           }
         }
 
-        // Ưu tiên 2: Nếu ngày xuất không khớp ngày nhập mà vẫn còn dư số lượng xuất, 
-        // trừ tiếp vào các mẻ gần nhất của sản phẩm đó để không bị kẹt số liệu
         if (expQty > 0) {
           for (let [key, stockItem] of stockMap.entries()) {
             if (expQty <= 0) break;
@@ -417,30 +462,32 @@ if (filterType === 'STOCK') {
       });
     }
 
-    return transactions.filter((item) => {
-      const t = (item.type || '').toUpperCase();
-      let matchType = false;
-      
-      if (filterType === 'ALL') {
-        matchType = true;
-      } else if (filterType === 'IN') {
-        matchType = (t === 'IN' || t === 'NHẬP' || t === 'ADJUST_IN' || t === 'ADJUST_OUT');
-      } else if (filterType === 'OUT') {
-        matchType = (t === 'OUT' || t === 'XUẤT');
-      } else {
-        matchType = (t === filterType);
-      }
+    return transactions
+      .filter((item) => {
+        const t = (item.type || '').toUpperCase();
+        let matchType = false;
+        
+        if (filterType === 'ALL') {
+          matchType = true;
+        } else if (filterType === 'IN') {
+          matchType = (t === 'IN' || t === 'NHẬP' || t === 'ADJUST_IN' || t === 'ADJUST_OUT');
+        } else if (filterType === 'OUT') {
+          matchType = (t === 'OUT' || t === 'XUẤT');
+        } else {
+          matchType = (t === filterType);
+        }
 
-      const matchDate = checkDateInRange(item.date);
-      const matchProduct = checkProductMatch(item.product_name);
-      const matchCustomer = !searchCustomer || item.customer_name === searchCustomer;
-      const matchReceiver = !searchReceiver || item.receiver_name === searchReceiver;
-      const matchPosition = !searchPosition || item.position_name === searchPosition;
-      const matchVehicle = !searchVehicle || item.note?.includes(searchVehicle);
-      const matchTicket = !searchTicket || item.so_phieu === searchTicket;
+        const matchDate = checkDateInRange(item.date);
+        const matchProduct = checkProductMatch(item.product_name);
+        const matchCustomer = !searchCustomer || item.customer_name === searchCustomer;
+        const matchReceiver = !searchReceiver || item.receiver_name === searchReceiver;
+        const matchPosition = !searchPosition || item.position_name === searchPosition;
+        const matchVehicle = !searchVehicle || item.note?.includes(searchVehicle);
+        const matchTicket = !searchTicket || item.so_phieu === searchTicket;
 
-      return matchType && matchDate && matchProduct && matchCustomer && matchReceiver && matchPosition && matchVehicle && matchTicket;
-    });
+        return matchType && matchDate && matchProduct && matchCustomer && matchReceiver && matchPosition && matchVehicle && matchTicket;
+      })
+      .map(enrichStorageForOut);
   }, [
     transactions, 
     filterType, 
@@ -451,13 +498,15 @@ if (filterType === 'STOCK') {
     searchPosition, 
     searchVehicle, 
     searchTicket,
-    distinctOptions.products
+    distinctOptions.products,
+    freeStorageDays,
+    storageRate
   ]);
 
   // =========================================================================
-  // TÍNH TOÁN TỔNG SỐ LƯỢNG, TỔNG NET & TỔNG TIỀN
+  // TÍNH TOÁN TỔNG SỐ LƯỢNG, TỔNG NET, TỔNG TIỀN & TỔNG LƯU KHO
   // =========================================================================
-const summaryStats = useMemo(() => {
+  const summaryStats = useMemo(() => {
     let totalQty = 0;
     let totalNetWeight = 0;
     let totalPrice = 0;
@@ -474,7 +523,7 @@ const summaryStats = useMemo(() => {
       const price = Number(item.price) || 0;
       
       const lineTotal = qty * net * price;
-      const lineNet = qty * net;
+      const lineNet = Number(item.tong_net) || (qty * net);
 
       if (t === 'ADJUST_OUT') {
         totalQty -= qty;
@@ -491,6 +540,8 @@ const summaryStats = useMemo(() => {
         const actualDays = Math.max(0, todayStart.diff(itemDateStart, 'day'));
         const chargeableDays = Math.max(0, actualDays - freeDays);
         totalStorageFee += chargeableDays * lineNet * rate;
+      } else if ((t === 'OUT' || t === 'XUẤT') && typeof item.storage_fee === 'number') {
+        totalStorageFee += item.storage_fee;
       }
     });
 
@@ -571,13 +622,27 @@ const summaryStats = useMemo(() => {
         </Tooltip>
       ),
     },
-...(filterType === 'STOCK' ? [
+    ...(filterType === 'STOCK' || filterType === 'OUT' ? [
       {
         title: 'Ngày Lưu',
         key: 'storage_days',
         width: 115,
         align: 'center',
         render: (_, r) => {
+          const isOut = (r.type || '').toUpperCase() === 'OUT' || (r.type || '').toUpperCase() === 'XUẤT';
+          if (isOut) {
+            if (typeof r.storage_days !== 'number') return '-';
+            const chargeableDays = Number(r.chargeable_days) || 0;
+            return (
+              <div style={{ lineHeight: 1.3 }}>
+                <b>{r.storage_days} ngày</b>
+                <div style={{ fontSize: 11, color: chargeableDays > 0 ? '#cf1322' : '#389e0d' }}>
+                  {chargeableDays > 0 ? `(Tính phí: ${chargeableDays}N)` : '(Miễn phí)'}
+                </div>
+              </div>
+            );
+          }
+
           if (!r.date) return '-';
           const actualDays = Math.max(0, dayjs().startOf('day').diff(dayjs(r.date).startOf('day'), 'day'));
           const chargeableDays = Math.max(0, actualDays - (Number(freeStorageDays) || 0));
@@ -597,6 +662,17 @@ const summaryStats = useMemo(() => {
         width: 120,
         align: 'right',
         render: (_, r) => {
+          const isOut = (r.type || '').toUpperCase() === 'OUT' || (r.type || '').toUpperCase() === 'XUẤT';
+          if (isOut) {
+            if (typeof r.storage_days !== 'number') return '-';
+            const fee = Number(r.storage_fee) || 0;
+            return (
+              <b style={{ color: fee > 0 ? '#cf1322' : '#8c8c8c', whiteSpace: 'nowrap' }}>
+                {fee > 0 ? `${fee.toLocaleString()} đ` : '0 đ'}
+              </b>
+            );
+          }
+
           if (!r.date) return '-';
           const actualDays = Math.max(0, dayjs().startOf('day').diff(dayjs(r.date).startOf('day'), 'day'));
           const chargeableDays = Math.max(0, actualDays - (Number(freeStorageDays) || 0));
@@ -608,7 +684,9 @@ const summaryStats = useMemo(() => {
             </b>
           );
         }
-      },
+      }
+    ] : []),
+    ...(filterType === 'STOCK' ? [
       {
         title: 'Thao Tác',
         key: 'action',
@@ -660,7 +738,7 @@ const summaryStats = useMemo(() => {
   return (
     <Layout style={{ minHeight: '100vh', background: '#4b8ef3', width: '100%', overflowX: 'hidden' }}>
       
-      {/* HEADER: Co giãn sát 2 mép viền */}
+      {/* HEADER */}
       <Header style={{ 
         background: '#001529', 
         color: '#fff', 
@@ -691,7 +769,7 @@ const summaryStats = useMemo(() => {
         </Flex>
       </Header>
 
-      {/* CONTENT: Đệm 6px trên mobile giúp tối đa hóa không gian */}
+      {/* CONTENT */}
       <Content style={{ padding: isMobile ? '6px' : '16px 20px', width: '100%', boxSizing: 'border-box' }}>
         {currentView === 'HISTORY' && (
           <Flex vertical gap={isMobile ? 'small' : 'middle'} style={{ width: '100%' }}>
@@ -699,14 +777,26 @@ const summaryStats = useMemo(() => {
             {/* TIÊU ĐỀ & DÀN NÚT HÀNH ĐỘNG */}
             <Flex justify="space-between" align="center" wrap="wrap" gap="small">
               <Title level={isMobile ? 5 : 4} style={{ margin: 0, color: '#fff', fontSize: isMobile ? 16 : 20 }}>
-                {filterType === 'STOCK' ? '📦 Tồn Kho Khả Dụng' : 'Lịch Sử Giao Dịch'}
+                {filterType === 'STOCK'
+                  ? '📦 Tồn Kho Khả Dụng'
+                  : filterType === 'OUT'
+                  ? '📤 Lịch Sử Xuất Kho'
+                  : 'Lịch Sử Giao Dịch'}
               </Title>
               
               <Space wrap size={[6, 6]}>
                 <Button 
                   size={isMobile ? 'small' : 'middle'}
                   icon={<PrinterOutlined />} 
-                  onClick={() => printReportHistory({ filterType, dateRange, transactions, filteredData: filteredTransactions })}
+                  onClick={() => printReportHistory({ 
+                    filterType, 
+                    dateRange, 
+                    transactions, 
+                    filteredData: filteredTransactions,
+                    freeStorageDays,
+                    storageRate,
+                    totalStorageFee: summaryStats.totalStorageFee
+                  })}
                   style={{ background: '#faad14', color: '#fff', fontWeight: 'bold' }}
                 >
                   In Báo Cáo
@@ -715,7 +805,13 @@ const summaryStats = useMemo(() => {
                 <Button 
                   size={isMobile ? 'small' : 'middle'}
                   icon={<FileExcelOutlined />} 
-                  onClick={() => exportExcelReportHistory({ filterType, filteredData: filteredTransactions })}
+                  onClick={() => exportExcelReportHistory({ 
+                    filterType, 
+                    filteredData: filteredTransactions,
+                    freeStorageDays,
+                    storageRate,
+                    totalStorageFee: summaryStats.totalStorageFee
+                  })}
                   style={{ background: '#13c2c2', color: '#fff', fontWeight: 'bold' }}
                 >
                   Xuất Excel
@@ -751,7 +847,7 @@ const summaryStats = useMemo(() => {
             >
               <Flex vertical gap="small">
                 
-                {/* DÒNG NÚT BẤM ẨN/HIỆN TOÀN BỘ BỘ LỌC ĐƯA LÊN TRÊN CÙNG */}
+                {/* DÒNG NÚT BẤM ẨN/HIỆN TOÀN BỘ BỘ LỌC */}
                 <Flex justify="end">
                   <Button 
                     type={showFilters ? "primary" : "default"}
@@ -768,10 +864,9 @@ const summaryStats = useMemo(() => {
                   </Button>
                 </Flex>
 
-                {/* TOÀN BỘ BỘ LỌC (LOẠI GIAO DỊCH, KHOẢNG NGÀY, LÀM MỚI VÀ KHUNG TRẮNG TÌM KIẾM CHI TIẾT) */}
+                {/* TOÀN BỘ BỘ LỌC */}
                 {showFilters && (
                   <Flex vertical gap="small" style={{ marginTop: 4, marginBottom: 8 }}>
-                    {/* DÒNG LỌC LOẠI GD, NGÀY THÁNG VÀ LÀM MỚI */}
                     <Flex justify="space-between" wrap="wrap" gap="small" align="center">
                       <Flex wrap="wrap" gap="small" style={{ width: isMobile ? '100%' : 'auto' }}>
                         <Select 
@@ -982,7 +1077,6 @@ const summaryStats = useMemo(() => {
                 </div>
               </Flex>
 
-              {/* Thanh phần trăm tiến độ */}
               <div style={{ marginTop: 8, background: '#00474f', borderRadius: 4, height: 8, overflow: 'hidden' }}>
                 <div 
                   style={{ 
@@ -1028,7 +1122,8 @@ const summaryStats = useMemo(() => {
                     {(summaryStats.totalNetWeight || 0).toLocaleString()} kg
                   </b>
                 </div>
-              {filterType === 'STOCK' && (
+
+                {(filterType === 'STOCK' || filterType === 'OUT') && (
                   <Flex align="center" gap={6} wrap="wrap">
                     <span style={{ color: '#595959', fontSize: isMobile ? 12 : 14 }}>🎁 Free:</span>
                     <InputNumber
@@ -1053,6 +1148,7 @@ const summaryStats = useMemo(() => {
                     </b>
                   </Flex>
                 )}
+
                 {summaryStats.totalPrice > 0 && (
                   <div>
                     <span style={{ color: '#595959', fontSize: isMobile ? 12 : 14 }}>💰 Tổng tiền: </span>

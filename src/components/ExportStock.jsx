@@ -25,6 +25,10 @@ export default function ExportStock({ selectedUser, onBack }) {
   const [loading, setLoading] = useState(false);
   const [savedData, setSavedData] = useState(null);
 
+  // Cấu hình tiền lưu kho
+  const [freeDays, setFreeDays] = useState(15);
+  const [storageRate, setStorageRate] = useState(18);
+
   // Gợi ý AutoComplete
   const [giamSatOptions, setGiamSatOptions] = useState([]);
   const [receiverList, setReceiverList] = useState([]);
@@ -39,6 +43,7 @@ export default function ExportStock({ selectedUser, onBack }) {
   const [selectedRowKeys, setSelectedRowKeys] = useState([]);
 
   const formItems = Form.useWatch('items', form) || [];
+  const exportDateWatch = Form.useWatch('date', form);
 
   // Bóc tách ghi chú
   const parseNoteInfo = (noteStr) => {
@@ -56,6 +61,77 @@ export default function ExportStock({ selectedUser, onBack }) {
       xe: clean(xeMatch ? xeMatch[1] : ''),
       gs: clean(gsMatch ? gsMatch[1] : '')
     };
+  };
+
+  // Tính tiền lưu kho cho từng dòng dựa theo số lượng/tổng Net đang xuất
+  const calculateRowStorage = (item) => {
+    const importDateStr = item?.import_date;
+    const tongNetExport = Number(item?.tong_net || 0);
+    const free = Number(freeDays) || 0;
+    const rate = Number(storageRate) || 0;
+
+    if (!importDateStr || tongNetExport <= 0) {
+      return { actualDays: 0, chargeableDays: 0, fee: 0 };
+    }
+
+    const baseEndDate = exportDateWatch && dayjs.isDayjs(exportDateWatch)
+      ? exportDateWatch.startOf('day')
+      : dayjs().startOf('day');
+
+    const start = dayjs(importDateStr).startOf('day');
+    const actualDays = Math.max(0, baseEndDate.diff(start, 'day'));
+    const chargeableDays = Math.max(0, actualDays - free);
+    const fee = Math.round(chargeableDays * tongNetExport * rate);
+
+    return { actualDays, chargeableDays, fee };
+  };
+
+  const totalStorageFee = useMemo(() => {
+    return formItems.reduce((sum, item) => sum + calculateRowStorage(item).fee, 0);
+  }, [formItems, freeDays, storageRate, exportDateWatch]);
+
+  // In phiếu tạm khi đang chọn / chỉnh số lượng trên form (chưa lưu DB)
+  const handlePrintTemp = () => {
+    const values = form.getFieldsValue();
+    const items = values.items || [];
+    if (items.length === 0) {
+      messageApi.warning('Chưa có dòng hàng nào để in phiếu tạm!');
+      return;
+    }
+
+    const dateFormatted = values.date ? values.date.format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD');
+    const enrichedItems = items.map((item) => {
+      const st = calculateRowStorage(item);
+      const qty = Number(item.so_luong || 0);
+      const net = Number(item.net || 0);
+      const tongNet = Number(item.tong_net || (Math.round(qty * net * 100) / 100));
+      return {
+        ...item,
+        tong_net: tongNet,
+        storageDays: st.actualDays,
+        chargeableDays: st.chargeableDays,
+        storageFee: st.fee,
+        note: item.note || '[PHIẾU TẠM]',
+      };
+    });
+
+    const tempPayload = {
+      soPhieu: `${values.so_phieu || 'PX_TAM'} (TẠM)`,
+      giamSat: values.giam_sat || '',
+      soXe: values.so_xe || '',
+      ngayGiaoDich: dateFormatted,
+      nguoiNhan: values.receiver_name || '',
+      address: values.address || '',
+      phone: values.phone || '',
+      note: values.note ? `${values.note} [PHIẾU TẠM]` : 'PHIẾU XUẤT TẠM',
+      freeDays: Number(freeDays) || 0,
+      storageRate: Number(storageRate) || 0,
+      totalStorageFee,
+      items: enrichedItems,
+      isSave: false,
+    };
+
+    exportPdfPhieuXuat(tempPayload);
   };
 
   // 1. TẢI DỮ LIỆU GỢI Ý & TÍNH SỐ PHIẾU XUẤT TIẾP THEO
@@ -264,7 +340,7 @@ export default function ExportStock({ selectedUser, onBack }) {
     form.setFieldsValue({ items: [...items] });
   };
 
-  // 4. LƯU BẢN GHI, XUẤT FILE VÀ TỰ ĐỘNG LÀM SẠCH FORM CHO PHIẾU XUẤT TIẾP THEO
+  // 4. LƯU BẢN GHI, GẮN TIỀN LƯU KHO VÀO SAVEDDATA & LÀM SẠCH FORM
   const handleSave = async (values) => {
     if (!values.items || values.items.length === 0) {
       messageApi.warning('Vui lòng chọn ít nhất 1 mặt hàng để xuất!');
@@ -300,7 +376,26 @@ export default function ExportStock({ selectedUser, onBack }) {
 
     const fullExportNote = `PX: ${soPhieu} |address: ${address} |phone: ${sdt} |Xe: ${soXe} |GS: ${nguoiGiamSat} |Note: ${userNote}`;
 
-    const insertPayload = values.items.map((item) => {
+    const enrichedItems = values.items.map((item) => {
+      const tongNetExport = Number(item.tong_net || Math.round((Number(item.so_luong || 0) * Number(item.net || 0)) * 100) / 100);
+      const start = item.import_date ? dayjs(item.import_date).startOf('day') : dayjs(dateFormatted).startOf('day');
+      const end = dayjs(dateFormatted).startOf('day');
+      const actualDays = item.import_date ? Math.max(0, end.diff(start, 'day')) : 0;
+      const chargeableDays = Math.max(0, actualDays - (Number(freeDays) || 0));
+      const storageFee = Math.round(chargeableDays * tongNetExport * (Number(storageRate) || 0));
+
+      return {
+        ...item,
+        tong_net: tongNetExport,
+        storageDays: actualDays,
+        chargeableDays,
+        storageFee
+      };
+    });
+
+    const computedTotalStorageFee = enrichedItems.reduce((sum, it) => sum + (it.storageFee || 0), 0);
+
+    const insertPayload = enrichedItems.map((item) => {
       const lineUuid = `TX_${crypto.randomUUID()}`;
 
       return {
@@ -346,19 +441,27 @@ export default function ExportStock({ selectedUser, onBack }) {
         soXe: values.so_xe || '',
         ngayGiaoDich: dateFormatted,
         nguoiNhan: values.receiver_name || '',
-        items: values.items
+        address: values.address || '',
+        phone: values.phone || '',
+        note: values.note || '',
+        freeDays: Number(freeDays) || 0,
+        storageRate: Number(storageRate) || 0,
+        totalStorageFee: computedTotalStorageFee,
+        items: enrichedItems
       };
 
       setSavedData(currentSavedData);
 
-      // TỰ ĐỘNG LÀM SẠCH FORM VÀ CẬP NHẬT SỐ PHIẾU XUẤT TIẾP THEO NGAY LẬP TỨC
       form.resetFields();
-      initFormData(); // Tự động tăng số phiếu xuất (VD: PX001 lên PX002)
+      form.setFieldsValue({ date: dayjs(), items: [] });
+      initFormData();
     }
     setLoading(false);
   };
+
   const handleClearForm = () => {
     form.resetFields();
+    form.setFieldsValue({ date: dayjs(), items: [] });
     setSavedData(null);
     initFormData();
   };
@@ -517,17 +620,27 @@ export default function ExportStock({ selectedUser, onBack }) {
         </Card>
 
         {/* THANH CÔNG CỤ DÒNG HÀNG XUẤT */}
-        <Flex justify="space-between" align="center" style={{ marginBottom: 10 }}>
+        <Flex justify="space-between" align="center" wrap="wrap" gap={8} style={{ marginBottom: 10 }}>
           <Title level={5} style={{ margin: 0, fontSize: isMobile ? 14 : 16 }}>Danh Sách Hàng Xuất</Title>
-          <Button 
-            type="primary" 
-            size={isMobile ? 'small' : 'middle'}
-            icon={<PlusCircleOutlined />} 
-            onClick={handleOpenStockModal}
-            style={{ background: '#1890ff', fontWeight: 'bold' }}
-          >
-            + Chọn Từ Tồn Kho
-          </Button>
+          <Space wrap size={[6, 6]}>
+            <Button
+              size={isMobile ? 'small' : 'middle'}
+              icon={<PrinterOutlined />}
+              onClick={handlePrintTemp}
+              style={{ background: '#faad14', borderColor: '#faad14', color: '#fff', fontWeight: 'bold' }}
+            >
+              In Tạm
+            </Button>
+            <Button 
+              type="primary" 
+              size={isMobile ? 'small' : 'middle'}
+              icon={<PlusCircleOutlined />} 
+              onClick={handleOpenStockModal}
+              style={{ background: '#1890ff', fontWeight: 'bold' }}
+            >
+              + Chọn Từ Tồn Kho
+            </Button>
+          </Space>
         </Flex>
 
         {/* DANH SÁCH CÁC DÒNG HÀNG XUẤT */}
@@ -545,24 +658,28 @@ export default function ExportStock({ selectedUser, onBack }) {
                 const originTon = Number(itemData.origin_ton || 0);
                 const currentSl = Number(itemData.so_luong || 0);
                 const remainingTon = originTon - currentSl;
+                const rowStorage = calculateRowStorage(itemData);
 
                 return (
                   <Card 
                     key={key} 
                     size="small" 
-                    bodyStyle={{ padding: isMobile ? '8px' : '12px',  backgroundColor: '#f8e9d2' }}
+                    bodyStyle={{ padding: isMobile ? '8px' : '12px', backgroundColor: '#f8e9d2' }}
                     title={
-                          <Space wrap size={[4, 4]}>
-                            <Text strong style={{ fontSize: isMobile ? 15 : 17, color: '#0958d9', backgroundColor: '#e6f7ff', padding: '3px 10px', borderRadius: '4px', border: '1px solid #91caff' }}>
-                              📦 Dòng hàng #{index + 1}
-                            </Text>
-                            <Tag color="blue" style={{ fontSize: 11 }}>Chủ: {itemData.customer_name || 'N/A'}</Tag>
-                            <Tag color="cyan" style={{ fontSize: 11 }}>Vị trí: {itemData.position_name || 'N/A'}</Tag>
-                            <Tag color={remainingTon < 0 ? 'red' : 'orange'} style={{ fontWeight: 'bold', fontSize: 11 }}>
-                              Còn: {remainingTon} / {originTon} {itemData.dvt}
-                            </Tag>
-                          </Space>
-                        }
+                      <Space wrap size={[4, 4]}>
+                        <Text strong style={{ fontSize: isMobile ? 15 : 17, color: '#0958d9', backgroundColor: '#e6f7ff', padding: '3px 10px', borderRadius: '4px', border: '1px solid #91caff' }}>
+                          📦 Dòng #{index + 1}: {itemData.product_name || 'Chưa có tên SP'}
+                        </Text>
+                        <Tag color="blue" style={{ fontSize: 11 }}>Chủ: {itemData.customer_name || 'N/A'}</Tag>
+                        <Tag color="cyan" style={{ fontSize: 11 }}>Vị trí: {itemData.position_name || 'N/A'}</Tag>
+                        <Tag color={remainingTon < 0 ? 'red' : 'orange'} style={{ fontWeight: 'bold', fontSize: 11 }}>
+                          Còn: {remainingTon} / {originTon} {itemData.dvt}
+                        </Tag>
+                        <Tag color={rowStorage.fee > 0 ? 'volcano' : 'green'} style={{ fontWeight: 'bold', fontSize: 11 }}>
+                          🧊 Lưu {rowStorage.actualDays}d (Tính {rowStorage.chargeableDays}d): {rowStorage.fee.toLocaleString()} đ
+                        </Tag>
+                      </Space>
+                    }
                     extra={
                       <Button type="text" danger size="small" icon={<DeleteOutlined />} onClick={() => remove(name)}>
                         Xóa
@@ -629,14 +746,14 @@ export default function ExportStock({ selectedUser, onBack }) {
 
         {/* TỔNG KẾT VÀ NÚT LƯU */}
         <Card 
-              bodyStyle={{ padding: isMobile ? '10px' : '16px' }}
-              style={{ 
-                marginTop: 14, 
-                background: '#c9e8ae', 
-                borderColor: '#91caff', 
-                borderRadius: 8 
-              }}
-            >
+          bodyStyle={{ padding: isMobile ? '10px' : '16px' }}
+          style={{ 
+            marginTop: 14, 
+            background: '#c9e8ae', 
+            borderColor: '#91caff', 
+            borderRadius: 8 
+          }}
+        >
           <Flex vertical gap="small">
             {groupedSummary.length > 0 && (
               <Flex vertical gap="small" style={{ width: '100%' }}>
@@ -665,6 +782,36 @@ export default function ExportStock({ selectedUser, onBack }) {
                 </Flex>
               </Flex>
             )}
+
+            <Flex 
+              justify="center" 
+              align="center" 
+              wrap="wrap" 
+              gap={8} 
+              style={{ borderTop: '1px dashed #adc6ff', paddingTop: 8 }}
+            >
+              <span style={{ fontSize: 13, fontWeight: 600 }}>🎁 Free:</span>
+              <InputNumber
+                size="small"
+                min={0}
+                max={365}
+                value={freeDays}
+                onChange={(val) => setFreeDays(val ?? 0)}
+                style={{ width: 58, fontWeight: 'bold' }}
+              />
+              <span style={{ fontSize: 13, fontWeight: 600 }}>ngày | Giá:</span>
+              <InputNumber
+                size="small"
+                min={0}
+                value={storageRate}
+                onChange={(val) => setStorageRate(val ?? 0)}
+                style={{ width: 65, fontWeight: 'bold' }}
+              />
+              <span style={{ fontSize: 13, fontWeight: 600 }}>đ/kg/ngày ➔</span>
+              <span style={{ fontSize: isMobile ? 14 : 16, fontWeight: 'bold', color: '#cf1322' }}>
+                🧊 Tổng phí lưu kho: {totalStorageFee.toLocaleString()} đ
+              </span>
+            </Flex>
 
             <div style={{ textAlign: 'center', borderTop: '1px dashed #adc6ff', paddingTop: 8 }}>
               <Title level={5} style={{ margin: 0, color: '#096dd9', fontSize: isMobile ? 14 : 16 }}>
@@ -738,7 +885,7 @@ export default function ExportStock({ selectedUser, onBack }) {
         <Card style={{ marginTop: 16, background: '#f6ffed', borderColor: '#b7eb8f', borderRadius: 8 }}>
           <Flex vertical gap="small">
             <Alert
-              message={`✅ Đã xuất kho thành công phiếu #${savedData.soPhieu} (${savedData.items.length} dòng hàng)`}
+              message={`✅ Đã xuất kho thành công phiếu #${savedData.soPhieu} (${savedData.items.length} dòng hàng) — Phí lưu kho: ${(savedData.totalStorageFee || 0).toLocaleString()} đ`}
               type="success"
               showIcon
             />
