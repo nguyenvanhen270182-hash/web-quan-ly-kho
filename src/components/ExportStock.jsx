@@ -29,10 +29,11 @@ export default function ExportStock({ selectedUser, onBack }) {
   const [freeDays, setFreeDays] = useState(15);
   const [storageRate, setStorageRate] = useState(18);
 
-  // Gợi ý AutoComplete
+  // Gợi ý AutoComplete & lịch sử đơn giá mặc định
   const [giamSatOptions, setGiamSatOptions] = useState([]);
   const [receiverList, setReceiverList] = useState([]);
   const [vehicleOptions, setVehicleOptions] = useState([]);
+  const [priceHistoryRows, setPriceHistoryRows] = useState([]);
 
   // Modal & Tồn kho
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -63,6 +64,41 @@ export default function ExportStock({ selectedUser, onBack }) {
     };
   };
 
+  // Tìm đơn giá mặc định từ lịch sử:
+  // 1) Khớp stock_uuid có price > 0
+  // 2) Khớp tên sản phẩm + net có price > 0
+  // 3) Khớp tên sản phẩm bất kỳ có price > 0
+  const findDefaultPrice = (item, rows = priceHistoryRows) => {
+    const allValidPriceRows = (rows || []).filter((r) => Number(r.price) > 0);
+    if (allValidPriceRows.length === 0) return 0;
+
+    if (item?.stock_uuid) {
+      const byUuid = allValidPriceRows.find((r) => r.stock_uuid === item.stock_uuid);
+      if (byUuid) return Number(byUuid.price) || 0;
+    }
+
+    const prodKey = (item?.product_name || '').trim().toLowerCase();
+    const netVal = Number(item?.net || 0);
+
+    if (prodKey) {
+      if (netVal > 0) {
+        const byProdAndNet = allValidPriceRows.find(
+          (r) =>
+            (r.product_name || '').trim().toLowerCase() === prodKey &&
+            Number(r.net || 0) === netVal
+        );
+        if (byProdAndNet) return Number(byProdAndNet.price) || 0;
+      }
+
+      const byProd = allValidPriceRows.find(
+        (r) => (r.product_name || '').trim().toLowerCase() === prodKey
+      );
+      if (byProd) return Number(byProd.price) || 0;
+    }
+
+    return 0;
+  };
+
   // Tính tiền lưu kho cho từng dòng dựa theo số lượng/tổng Net đang xuất
   const calculateRowStorage = (item) => {
     const importDateStr = item?.import_date;
@@ -90,7 +126,7 @@ export default function ExportStock({ selectedUser, onBack }) {
     return formItems.reduce((sum, item) => sum + calculateRowStorage(item).fee, 0);
   }, [formItems, freeDays, storageRate, exportDateWatch]);
 
-  // In phiếu tạm khi đang chọn / chỉnh số lượng trên form (chưa lưu DB)
+  // In phiếu tạm khi đang chọn / chỉnh số lượng trên form
   const handlePrintTemp = () => {
     const values = form.getFieldsValue();
     const items = values.items || [];
@@ -100,14 +136,22 @@ export default function ExportStock({ selectedUser, onBack }) {
     }
 
     const dateFormatted = values.date ? values.date.format('YYYY-MM-DD') : dayjs().format('YYYY-MM-DD');
+    let tempTotalAmount = 0;
+
     const enrichedItems = items.map((item) => {
       const st = calculateRowStorage(item);
       const qty = Number(item.so_luong || 0);
       const net = Number(item.net || 0);
       const tongNet = Number(item.tong_net || (Math.round(qty * net * 100) / 100));
+      const effectivePrice = Number(item.price || 0) > 0 ? Number(item.price) : findDefaultPrice(item);
+      const lineAmount = qty * (net > 0 ? net : 1) * effectivePrice;
+      tempTotalAmount += lineAmount;
+
       return {
         ...item,
+        price: effectivePrice,
         tong_net: tongNet,
+        amount: lineAmount,
         storageDays: st.actualDays,
         chargeableDays: st.chargeableDays,
         storageFee: st.fee,
@@ -127,6 +171,7 @@ export default function ExportStock({ selectedUser, onBack }) {
       freeDays: Number(freeDays) || 0,
       storageRate: Number(storageRate) || 0,
       totalStorageFee,
+      totalAmount: tempTotalAmount,
       items: enrichedItems,
       isSave: false,
     };
@@ -134,7 +179,7 @@ export default function ExportStock({ selectedUser, onBack }) {
     exportPdfPhieuXuat(tempPayload);
   };
 
-  // 1. TẢI DỮ LIỆU GỢI Ý & TÍNH SỐ PHIẾU XUẤT TIẾP THEO
+  // 1. TẢI DỮ LIỆU GỢI Ý, ĐƠN GIÁ MẶC ĐỊNH & TÍNH SỐ PHIẾU XUẤT TIẾP THEO
   const initFormData = async () => {
     try {
       const { data, error } = await supabase
@@ -146,6 +191,8 @@ export default function ExportStock({ selectedUser, onBack }) {
       if (error) throw error;
 
       if (data && data.length > 0) {
+        setPriceHistoryRows(data);
+
         const outTickets = data
           .filter((t) => t.type === 'OUT' && t.so_phieu && t.so_phieu.toUpperCase().startsWith('PX'))
           .map((t) => {
@@ -180,6 +227,7 @@ export default function ExportStock({ selectedUser, onBack }) {
         setVehicleOptions(Array.from(xeSet).map((xe) => ({ value: xe })));
         setReceiverList(Array.from(receiverMap.values()));
       } else {
+        setPriceHistoryRows([]);
         form.setFieldsValue({ so_phieu: 'PX001' });
       }
     } catch (err) {
@@ -198,7 +246,7 @@ export default function ExportStock({ selectedUser, onBack }) {
     }
   };
 
-  // 3. TÍNH TOÁN TỒN KHO
+  // 3. TÍNH TOÁN TỒN KHO & LẤY ĐƠN GIÁ TỪ CHÍNH LÔ NHẬP
   const fetchAvailableStock = async () => {
     setLoadingStock(true);
     try {
@@ -209,6 +257,9 @@ export default function ExportStock({ selectedUser, onBack }) {
         .order('id', { ascending: true });
 
       if (error) throw error;
+
+      const latestFirstRows = [...(data || [])].reverse();
+      setPriceHistoryRows(latestFirstRows);
 
       const stockMap = new Map();
 
@@ -228,6 +279,8 @@ export default function ExportStock({ selectedUser, onBack }) {
             lot_no: row.lot_no || '',
             dvt: row.dvt || 'Thùng',
             net: Number(row.net || 0),
+            price: Number(row.price || 0),
+            default_price: Number(row.price || 0),
             import_date: row.type === 'IN' ? row.date : '',
             in_qty: 0,
             out_qty: 0,
@@ -237,6 +290,15 @@ export default function ExportStock({ selectedUser, onBack }) {
         }
 
         const item = stockMap.get(lotKey);
+        const rowPrice = Number(row.price || 0);
+        if (row.type === 'IN' && rowPrice > 0) {
+          item.price = rowPrice;
+          item.default_price = rowPrice;
+        } else if (rowPrice > 0 && !(Number(item.default_price) > 0)) {
+          item.price = rowPrice;
+          item.default_price = rowPrice;
+        }
+
         if (row.type === 'IN') {
           item.in_qty += Number(row.so_luong || 0);
           if (row.date) item.import_date = row.date;
@@ -254,9 +316,16 @@ export default function ExportStock({ selectedUser, onBack }) {
       stockMap.forEach((val) => {
         const ton = val.in_qty - val.out_qty;
         if (ton > 0) {
+          const resolvedPrice =
+            Number(val.default_price || 0) > 0
+              ? Number(val.default_price)
+              : findDefaultPrice(val, latestFirstRows);
+
           stockAvailableList.push({
             ...val,
             key: val.stock_uuid,
+            price: resolvedPrice,
+            default_price: resolvedPrice,
             ton_sl: ton,
             ton_net: Math.round(ton * val.net * 100) / 100
           });
@@ -281,33 +350,60 @@ export default function ExportStock({ selectedUser, onBack }) {
     fetchAvailableStock();
   };
 
-  const handleAddSelectedStockToForm = () => {
+ const handleAddSelectedStockToForm = () => {
     if (selectedStockRows.length === 0) {
       messageApi.warning('Vui lòng chọn ít nhất 1 mặt hàng tồn!');
       return;
     }
 
     const currentItems = form.getFieldValue('items') || [];
-    
-    const newItems = selectedStockRows.map((stock) => ({
-      stock_uuid: stock.stock_uuid,
-      product_name: stock.product_name,
-      product_code: stock.product_code,
-      customer_name: stock.customer_name,
-      customer_code: stock.customer_code,
-      position_name: stock.position_name,
-      position_code: stock.position_code,
-      lot_no: stock.lot_no,
-      dvt: stock.dvt,
-      net: stock.net,
-      import_date: stock.import_date || stock.date || '',
-      origin_ton: Number(stock.ton_sl),
-      so_luong: Number(stock.ton_sl),
-      tong_net: Math.round(stock.ton_sl * stock.net * 100) / 100,
-      price: 0,
-      mfg: stock.mfg ? dayjs(stock.mfg) : null,
-      exp: stock.exp ? dayjs(stock.exp) : null,
-    }));
+    const validPriceHistory = (priceHistoryRows || []).filter((r) => Number(r.price) > 0);
+
+    const newItems = selectedStockRows.map((stock) => {
+      const prodKey = (stock.product_name || '').trim().toLowerCase();
+      const netVal = Number(stock.net || 0);
+
+      // Ưu tiên 1: cùng tên SP + cùng Net trong lịch sử có giá > 0
+      const matchExact = validPriceHistory.find(
+        (r) =>
+          (r.product_name || '').trim().toLowerCase() === prodKey &&
+          Number(r.net || 0) === netVal
+      );
+
+      // Ưu tiên 2: cùng tên SP trong lịch sử có giá > 0
+      const matchProd = validPriceHistory.find(
+        (r) => (r.product_name || '').trim().toLowerCase() === prodKey
+      );
+
+      const resolvedPrice =
+        Number(stock.default_price || 0) > 0
+          ? Number(stock.default_price)
+          : matchExact
+          ? Number(matchExact.price)
+          : matchProd
+          ? Number(matchProd.price)
+          : 0;
+
+      return {
+        stock_uuid: stock.stock_uuid,
+        product_name: stock.product_name,
+        product_code: stock.product_code,
+        customer_name: stock.customer_name,
+        customer_code: stock.customer_code,
+        position_name: stock.position_name,
+        position_code: stock.position_code,
+        lot_no: stock.lot_no,
+        dvt: stock.dvt,
+        net: stock.net,
+        import_date: stock.import_date || stock.date || '',
+        origin_ton: Number(stock.ton_sl),
+        so_luong: Number(stock.ton_sl),
+        tong_net: Math.round(stock.ton_sl * stock.net * 100) / 100,
+        price: resolvedPrice,
+        mfg: stock.mfg ? dayjs(stock.mfg) : null,
+        exp: stock.exp ? dayjs(stock.exp) : null,
+      };
+    });
 
     form.setFieldsValue({ items: [...currentItems, ...newItems] });
     setIsModalOpen(false);
@@ -378,6 +474,7 @@ export default function ExportStock({ selectedUser, onBack }) {
 
     const enrichedItems = values.items.map((item) => {
       const tongNetExport = Number(item.tong_net || Math.round((Number(item.so_luong || 0) * Number(item.net || 0)) * 100) / 100);
+      const resolvedPrice = Number(item.price || 0) > 0 ? Number(item.price) : findDefaultPrice(item);
       const start = item.import_date ? dayjs(item.import_date).startOf('day') : dayjs(dateFormatted).startOf('day');
       const end = dayjs(dateFormatted).startOf('day');
       const actualDays = item.import_date ? Math.max(0, end.diff(start, 'day')) : 0;
@@ -386,6 +483,7 @@ export default function ExportStock({ selectedUser, onBack }) {
 
       return {
         ...item,
+        price: resolvedPrice,
         tong_net: tongNetExport,
         storageDays: actualDays,
         chargeableDays,
@@ -476,6 +574,7 @@ export default function ExportStock({ selectedUser, onBack }) {
     { title: 'Vị Trí', dataIndex: 'position_name', key: 'position_name', width: 110 },
     { title: 'ĐVT', dataIndex: 'dvt', key: 'dvt', width: 75, align: 'center' },
     { title: 'Net', dataIndex: 'net', key: 'net', width: 75, align: 'right' },
+    { title: 'Giá Gợi Ý', dataIndex: 'default_price', key: 'default_price', width: 95, align: 'right', render: (p) => (p > 0 ? `${Number(p).toLocaleString()} đ` : '-') },
     { 
       title: 'Tồn Khả Dụng', 
       dataIndex: 'ton_sl', 
