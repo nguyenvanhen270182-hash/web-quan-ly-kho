@@ -568,6 +568,35 @@ export default function ExportStock({ selectedUser, onBack }) {
   const totalQty = formItems.reduce((sum, item) => sum + Number(item?.so_luong || 0), 0);
   const totalNet = formItems.reduce((sum, item) => sum + Number(item?.tong_net || 0), 0);
 
+  // 1. Tính tổng từ TẤT CẢ các key đã chọn (bất kể đang đứng ở trang 1, 2 hay 3)
+const selectedStockSummary = useMemo(() => {
+  const keySet = new Set(selectedRowKeys);
+  let totalQty = 0;
+  let totalNet = 0;
+  let count = 0;
+
+  for (const row of availableStock) {
+    if (!keySet.has(row.stock_uuid)) continue;
+    count += 1;
+
+    const qty = Number(row.ton_sl ?? row.so_luong ?? 0) || 0;
+    const net = Number(row.net ?? 0) || 0;
+    const rowNet =
+      row.ton_net != null && row.ton_net !== ''
+        ? Number(row.ton_net) || 0
+        : Math.round(qty * net * 100) / 100;
+
+    totalQty += qty;
+    totalNet += rowNet;
+  }
+
+  return {
+    count,
+    totalQty,
+    totalNet: Math.round(totalNet * 100) / 100,
+  };
+}, [availableStock, selectedRowKeys]);
+
   const stockColumns = [
     { title: 'Tên Sản Phẩm', dataIndex: 'product_name', key: 'product_name', width: 140, render: (t) => <b>{t}</b> },
     { title: 'Chủ Hàng', dataIndex: 'customer_name', key: 'customer_name', width: 120 },
@@ -938,47 +967,81 @@ export default function ExportStock({ selectedUser, onBack }) {
       </Form>
 
       {/* MODAL CHỌN TỒN KHO */}
-      <Modal
-        title="CHỌN HÀNG TỪ TỒN KHO"
-        open={isModalOpen}
-        onCancel={() => setIsModalOpen(false)}
-        onOk={handleAddSelectedStockToForm}
-        okText={`Thêm (${selectedRowKeys.length}) dòng`}
-        cancelText="Đóng"
-        width={isMobile ? '95%' : 900}
+       <Modal
+  title="CHỌN HÀNG TỪ TỒN KHO"
+  open={isModalOpen}
+  onCancel={() => setIsModalOpen(false)}
+  width={isMobile ? '96%' : 980}
+  style={{ top: 16 }}
+  footer={
+    <div
+      style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        gap: 10,
+        flexWrap: 'wrap',
+      }}
+    >
+      <div
+        style={{
+          padding: '6px 12px',
+          background: '#f0f7ff',
+          border: '1px solid #91caff',
+          borderRadius: 6,
+          fontSize: 13,
+          fontWeight: 500,
+        }}
       >
-        <Flex vertical gap="small" style={{ marginTop: 8 }}>
-          <Input 
-            placeholder="Tìm theo tên sản phẩm, chủ hàng, vị trí..." 
-            prefix={<SearchOutlined />} 
-            value={stockSearchText}
-            onChange={(e) => setStockSearchText(e.target.value)}
-            allowClear
-          />
+        Đã chọn: <b>{selectedStockSummary.count}</b> lô &nbsp;|&nbsp;
+        Tổng SL: <b style={{ color: '#096dd9' }}>{selectedStockSummary.totalQty.toLocaleString()}</b> &nbsp;|&nbsp;
+        Tổng Net: <b style={{ color: '#00897b' }}>{selectedStockSummary.totalNet.toLocaleString()} kg</b>
+      </div>
 
-          <Table 
-            rowKey="stock_uuid"
-            loading={loadingStock}
-            dataSource={filteredAvailableStock}
-            columns={stockColumns}
-            scroll={{ x: 650 }}
-            rowSelection={{
-              type: 'checkbox',
-              selectedRowKeys: selectedRowKeys,
-              onChange: (keys, rows) => {
-                setSelectedRowKeys(keys);
-                setSelectedStockRows(rows);
-              },
-              getCheckboxProps: (record) => ({
-                disabled: existingStockUuids.includes(record.stock_uuid),
-              }),
-            }}
-            pagination={{ pageSize: 5 }}
-            size="small"
-          />
-        </Flex>
-      </Modal>
+      <Space>
+        <Button onClick={() => setIsModalOpen(false)}>Đóng</Button>
+        <Button
+          type="primary"
+          disabled={selectedStockSummary.count === 0}
+          onClick={handleAddSelectedStockToForm}
+        >
+          Thêm ({selectedStockSummary.count}) dòng
+        </Button>
+      </Space>
+    </div>
+  }
+>
+  {/* 1. Ô tìm kiếm */}
+  <Input
+    allowClear
+    prefix={<SearchOutlined />}
+    placeholder="Tìm theo tên sản phẩm, chủ hàng, vị trí..."
+    value={stockSearchText}
+    onChange={(e) => setStockSearchText(e.target.value)}
+    style={{ marginBottom: 10 }}
+  />
 
+  {/* 2. Bảng tồn kho */}
+  <Table
+    rowKey="stock_uuid"
+    size="small"
+    loading={loadingStock}
+    columns={stockColumns}
+    dataSource={filteredAvailableStock}
+    scroll={{ x: 760, y: 300 }}
+    pagination={{ pageSize: 10 }}
+    rowSelection={{
+      preserveSelectedRowKeys: true,
+      selectedRowKeys,
+      onChange: (keys) => {
+        setSelectedRowKeys(keys);
+        const keySet = new Set(keys);
+        setSelectedStockRows(availableStock.filter((r) => keySet.has(r.stock_uuid)));
+      },
+    }}
+  />
+</Modal>
+       
       {/* KẾT QUẢ VỪA XUẤT */}
       {savedData && (
         <Card style={{ marginTop: 16, background: '#f6ffed', borderColor: '#b7eb8f', borderRadius: 8 }}>
